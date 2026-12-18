@@ -1,0 +1,2 @@
+SmartMap AI 0.1.0
+MVP starter release
