@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/utils.ts","./src/vite-env.d.ts","./src/components/chatpanel.tsx","./src/components/header.tsx","./src/components/map3dpanel.tsx","./src/components/mappanel.tsx","./src/components/pinicon.tsx","./src/components/sidepanel.tsx"],"version":"5.9.3"}
