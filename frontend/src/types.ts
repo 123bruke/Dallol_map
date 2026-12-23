@@ -1,3 +1,5 @@
+// Type definitions for the Dallol map application
+
 export interface Geometry {
   type: string
   coordinates: unknown

@@ -1,22 +1,26 @@
+// Utility functions for the Dallol map application
+
 import type { GeoFeature } from './types'
 
 // Monochrome shades to keep the UI black and white.
 const PALETTE = [
-  '#000000',
+  '#000000', // black
   '#262626',
   '#4d4d4d',
   '#1a1a1a',
   '#666666',
   '#333333',
-  '#808080',
-  '#0d0d0d',
+  '#808080', // gray
+  '#0d0d0d', // dark gray
 ]
 
+// Get the category string from a feature's properties
 export function categoryOf(feature: GeoFeature): string {
   const value = feature.properties?.category
   return typeof value === 'string' && value ? value : 'other'
 }
 
+// Get a color from the monochrome palette based on category hash
 export function categoryColor(category: string): string {
   let hash = 0
   for (let i = 0; i < category.length; i += 1) {
@@ -25,6 +29,7 @@ export function categoryColor(category: string): string {
   return PALETTE[hash % PALETTE.length]
 }
 
+// Get a human-readable title from feature properties
 export function featureTitle(feature: GeoFeature): string {
   const props = feature.properties ?? {}
   const name = props.name ?? props.title
@@ -32,6 +37,7 @@ export function featureTitle(feature: GeoFeature): string {
   return `Unnamed ${categoryOf(feature)}`
 }
 
+// Walk through geometry coordinates to find center point
 export function geometryCenter(feature: GeoFeature): [number, number] | null {
   const geometry = feature.geometry
   if (!geometry) return null
@@ -49,12 +55,14 @@ export function geometryCenter(feature: GeoFeature): [number, number] | null {
   return walk(geometry.coordinates)
 }
 
+// Compute the bounding box [min/max lon, lat] for a set of features
 export function geojsonBounds(features: GeoFeature[]): [[number, number], [number, number]] | null {
   let minLon = Infinity
   let minLat = Infinity
   let maxLon = -Infinity
   let maxLat = -Infinity
-  const visit = (coords: unknown) => {
+
+const visit = (coords: unknown) => {
     if (!Array.isArray(coords)) return
     if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
       const lon = coords[0]
@@ -67,6 +75,7 @@ export function geojsonBounds(features: GeoFeature[]): [[number, number], [numbe
     }
     coords.forEach(visit)
   }
+
   features.forEach((feature) => visit(feature.geometry?.coordinates))
   if (!Number.isFinite(minLon)) return null
   return [

@@ -1,3 +1,4 @@
+// 2D map panel using MapLibre GL
 import { useEffect, useRef } from 'react'
 import maplibregl, { type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
@@ -12,6 +13,7 @@ interface MapPanelProps {
   onSelect: (feature: GeoFeature | null) => void
 }
 
+// Map style configuration using OpenStreetMap tiles
 const STYLE: maplibregl.StyleSpecification = {
   version: 8,
   sources: {
@@ -25,6 +27,7 @@ const STYLE: maplibregl.StyleSpecification = {
   layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
 }
 
+// Add index to features for DOM selection
 function withIndex(features: GeoFeature[]): GeoJSON.FeatureCollection {
   return {
     type: 'FeatureCollection',
@@ -46,6 +49,7 @@ export default function MapPanel({
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MapLibreMap | null>(null)
   const readyRef = useRef(false)
+  // Keep references to props for syncing
   const featuresRef = useRef(features)
   const layersRef = useRef(layers)
   const visibleRef = useRef(visibleLayers)
@@ -55,6 +59,7 @@ export default function MapPanel({
   visibleRef.current = visibleLayers
   onSelectRef.current = onSelect
 
+  // Determine which layer IDs to interact with based on visible layers
   const activeClickLayers = (map: MapLibreMap): string[] => {
     const style = map.getStyle()
     if (!style) return []
@@ -64,6 +69,7 @@ export default function MapPanel({
     return ids.filter((id) => Boolean(style.layers?.some((layer) => layer.id === id)))
   }
 
+  // Sync GeoJSON data and layer visibility with the map
   const syncLayers = () => {
     const map = mapRef.current
     if (!map || !readyRef.current) return
@@ -74,6 +80,7 @@ export default function MapPanel({
 
     layersRef.current.forEach((layer) => {
       const color = categoryColor(layer.id)
+      // Create indexed GeoJSON data for this layer's features
       const data = withIndex(
         featuresRef.current.filter(
           (feature) => (feature.properties?.category ?? 'other') === layer.id,
@@ -88,12 +95,14 @@ export default function MapPanel({
       keepLayers.add(lineId)
       keepLayers.add(fillId)
 
+      // Add or update the source
       const source = map.getSource(sourceId) as GeoJSONSource | undefined
       if (source) source.setData(data)
       else map.addSource(sourceId, { type: 'geojson', data })
 
       const visibility = visibleRef.current[layer.id] === false ? 'none' : 'visible'
 
+      // Add fill layer for polygons if not exists
       if (!map.getLayer(fillId)) {
         map.addLayer({
           id: fillId,
@@ -103,6 +112,7 @@ export default function MapPanel({
           paint: { 'fill-color': color, 'fill-opacity': 0.28, 'fill-outline-color': '#000000' },
         })
       }
+      // Add line layer for polygon boundaries if not exists
       if (!map.getLayer(lineId)) {
         map.addLayer({
           id: lineId,
@@ -112,6 +122,7 @@ export default function MapPanel({
           paint: { 'line-color': color, 'line-width': 2.5 },
         })
       }
+      // Add circle layer for points if not exists
       if (!map.getLayer(pointId)) {
         map.addLayer({
           id: pointId,
@@ -127,11 +138,13 @@ export default function MapPanel({
         })
       }
 
+      // Set visibility for all three layer types
       map.setLayoutProperty(fillId, 'visibility', visibility)
       map.setLayoutProperty(lineId, 'visibility', visibility)
       map.setLayoutProperty(pointId, 'visibility', visibility)
     })
 
+    // Remove temporary layers that are no longer needed
     ;(map.getStyle()?.layers ?? [])
       .map((layer) => layer.id)
       .filter((id) => id.startsWith('sm-') && !keepLayers.has(id) && id !== 'sm-center-ring')
@@ -141,6 +154,7 @@ export default function MapPanel({
       .filter((id) => id.startsWith('sm-src-') && !keepSources.has(id))
       .forEach((id) => map.removeSource(id))
 
+    // Add center marker if center coordinates provided
     if (center) {
       const centerData: GeoJSON.FeatureCollection = {
         type: 'FeatureCollection',
@@ -171,12 +185,13 @@ export default function MapPanel({
     }
   }
 
+  // Initialize the MapLibre map
   useEffect(() => {
     if (!containerRef.current) return
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: STYLE,
-      center: [39.2699, 8.5417],
+      center: [39.2699, 8.5417], // Default center coordinates
       zoom: 11,
       attributionControl: { compact: true },
     })
@@ -189,6 +204,7 @@ export default function MapPanel({
       syncLayers()
     })
 
+    // Handle click events to select features
     map.on('click', (event) => {
       const hitLayers = activeClickLayers(map)
       if (hitLayers.length === 0) return
@@ -201,6 +217,7 @@ export default function MapPanel({
       onSelectRef.current(Number.isFinite(index) ? featuresRef.current[index] ?? null : null)
     })
 
+    // Change cursor when hovering over features
     map.on('mousemove', (event) => {
       const hitLayers = activeClickLayers(map)
       const hits = hitLayers.length
@@ -209,6 +226,7 @@ export default function MapPanel({
       map.getCanvas().style.cursor = hits.length ? 'pointer' : ''
     })
 
+    // Handle window resize
     const handleResize = () => map.resize()
     window.addEventListener('resize', handleResize)
 
@@ -221,22 +239,25 @@ export default function MapPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // Sync layers when features/layers/visibleLayers/center change
   useEffect(() => {
     syncLayers()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [features, layers, visibleLayers, center])
 
+  // Fit map bounds to features when they change
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
-    if (features.length === 0 && !center) return
     const run = () => {
       const bounds = geojsonBounds(features)
       if (bounds) {
         const [[minLon, minLat], [maxLon, maxLat]] = bounds
         if (minLon === maxLon && minLat === maxLat) {
+          // Single point: fly to zoom 14
           map.flyTo({ center: [minLon, minLat], zoom: 14, essential: true })
         } else {
+          // Fit to bounds with padding
           map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: 700 })
         }
       } else if (center) {
