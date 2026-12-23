@@ -11,6 +11,10 @@
     <link rel="preconnect" href="https://tile.openstreetmap.org" />
   </head>
   <body>
+    <script>
+      // CesiumJS loads its workers and textures from this base path.
+      window.CESIUM_BASE_URL = '/cesium'
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -140,7 +140,7 @@ export default function App() {
         <ChatPanel
           messages={messages}
           loading={loading}
-          disabled={Boolean(healthError) && !health}
+          disabled={false}
           onSend={(text) => void handleSend(text)}
           onNewChat={handleNewChat}
         />

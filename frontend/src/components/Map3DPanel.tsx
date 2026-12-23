@@ -1,10 +1,11 @@
-// Main 3D map panel with Three.js rendering
-// Features: buildings with height variation, OSM tile ground, interactive controls, feature selection
-import { useEffect, useRef } from 'react'
-import * as THREE from 'three'
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import type { Center, GeoFeature, Layer } from '../types'
-import { categoryColor, geojsonBounds } from '../utils'
+// 3D map panel powered by CesiumJS.
+// Features: realistic buildings (Google Photorealistic 3D Tiles or extruded GeoJSON),
+// satellite/OSM imagery, optional terrain, cat tracking and monochrome controls.
+import { useEffect, useMemo, useRef, useState } from 'react'
+import * as Cesium from 'cesium'
+import 'cesium/Build/Cesium/Widgets/widgets.css'
+import type { CatTrack, CatTrackPoint, Center, GeoFeature, Layer } from '../types'
+import { categoryColor, categoryOf, featureTitle, geojsonBounds, geometryCenter } from '../utils'
 
 interface Map3DPanelProps {
   features: GeoFeature[]
@@ -13,40 +14,84 @@ interface Map3DPanelProps {
   center: Center | null
   selected: GeoFeature | null
   onSelect: (feature: GeoFeature | null) => void
+  // Optional live cat tracking records. Real positions only; no simulated data.
+  cats?: CatTrack[]
 }
 
-// Default camera center (rough center of typical map area)
+// Default camera center when no feature data is present.
 const DEFAULT_CENTER = { lat: 8.5417, lon: 39.2699 }
 
-// Conversion constants: meters per degree latitude/longitude
-const M_PER_LAT = 110540
-const M_PER_LON = 111320
-// Earth circumference in meters for tile zoom calculation
-const EARTH_CIRCUMFERENCE = 40075016.686
-const MAX_TILE_ZOOM = 18
+// Categories that are flat land cover instead of buildings.
+const FLAT_CATEGORIES = new Set([
+  'park',
+  'water',
+  'lake',
+  'river',
+  'forest',
+  'landuse',
+  'boundary',
+  'natural',
+  'greenery',
+  'area',
+])
 
-// Scene view parameters for coordinate projection
-interface SceneView {
-  anchorLat: number
-  anchorLon: number
-  viewSpan: number
-  unit: number
-  project: (lon: number, lat: number) => { x: number; z: number }
-}
+// Simple cat face icon used as a 3D billboard (no external asset needed).
+const CAT_ICON = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+    <circle cx="32" cy="32" r="29" fill="#ffffff" stroke="#000000" stroke-width="3"/>
+    <path d="M19 27 L17 12 L29 19 A15 15 0 1 1 35 19 L47 12 L45 27 A15 15 0 1 1 19 27 Z" fill="#111111"/>
+    <circle cx="26" cy="31" r="2.6" fill="#ffffff"/>
+    <circle cx="38" cy="31" r="2.6" fill="#ffffff"/>
+    <path d="M28 37 L32 41 L36 37" stroke="#ffffff" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+  </svg>`,
+)}`
 
 type Coord = [number, number]
 
-// Check if value is a coordinate pair [lon, lat]
+// Feature information shown in the building info card.
+interface FeatureInfoCard {
+  kind: 'feature'
+  title: string
+  subtitle: string
+  rows: Array<[string, string]>
+}
+
+// Cat information shown in the cat info card.
+interface CatInfoCard {
+  kind: 'cat'
+  title: string
+  subtitle: string
+  rows: Array<[string, string]>
+}
+
+type InfoCard = FeatureInfoCard | CatInfoCard
+
+// Runtime record for one cat entity (supports smooth position interpolation).
+interface CatRuntime {
+  entity: Cesium.Entity | null
+  from: Cesium.Cartesian3
+  to: Cesium.Cartesian3
+  start: number
+}
+
+// Validate a coordinate pair.
 function isCoord(value: unknown): value is Coord {
   return (
     Array.isArray(value) &&
     value.length >= 2 &&
     typeof value[0] === 'number' &&
-    typeof value[1] === 'number'
+    typeof value[1] === 'number' &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1])
   )
 }
 
-// Hash text to generate consistent numeric index from string
+// Check WGS84 lon/lat ranges.
+function validLonLat(lon: number, lat: number): boolean {
+  return lon >= -180 && lon <= 180 && lat >= -90 && lat <= 90
+}
+
+// Hash text to pick a stable color/variation.
 function hashText(text: string): number {
   let hash = 0
   for (let i = 0; i < text.length; i += 1) {
@@ -55,485 +100,249 @@ function hashText(text: string): number {
   return hash
 }
 
-// Compute view parameters based on features or center
-function computeView(features: GeoFeature[], center: Center | null): SceneView {
-  const bounds = geojsonBounds(features)
-  let anchorLat = DEFAULT_CENTER.lat
-  let anchorLon = DEFAULT_CENTER.lon
-  let spanX = 0
-  let spanZ = 0
-
-  if (bounds) {
-    const [[minLon, minLat], [maxLon, maxLat]] = bounds
-    anchorLat = (minLat + maxLat) / 2
-    anchorLon = (minLon + maxLon) / 2
-    // Adjust longitude distance for latitude (cosine factor)
-    const mPerLon = M_PER_LON * Math.cos((anchorLat * Math.PI) / 180)
-    spanX = (maxLon - minLon) * mPerLon
-    spanZ = (maxLat - minLat) * M_PER_LAT
-  } else if (center) {
-    anchorLat = center.lat
-    anchorLon = center.lon
+// Convert an unknown property to a finite number or null.
+function toNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) return parsed
   }
-
-  // Use the maximum span to determine appropriate zoom level
-  const viewSpan = Math.max(spanX, spanZ, 700)
-  // unit controls building size: larger span = larger unit = bigger buildings
-  const unit = Math.max(35, Math.min(260, viewSpan * 0.028))
-  const mPerLon = M_PER_LON * Math.cos((anchorLat * Math.PI) / 180)
-  const project = (lon: number, lat: number) => ({
-    x: (lon - anchorLon) * mPerLon,
-    z: (anchorLat - lat) * M_PER_LAT,
-  })
-  return { anchorLat, anchorLon, viewSpan, unit, project }
+  return null
 }
 
-// Dispose of THREE.js objects to free memory (geometries, materials)
-function disposeObject(object: THREE.Object3D) {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh
-    if (mesh.geometry) mesh.geometry.dispose()
-    const material = mesh.material as THREE.Material | THREE.Material[] | undefined
-    const disposeMaterial = (item: THREE.Material) => {
-      const map = (item as THREE.MeshStandardMaterial).map
-      if (map) map.dispose()
-      item.dispose()
-    }
-    if (Array.isArray(material)) material.forEach(disposeMaterial)
-    else if (material) disposeMaterial(material)
-  })
+// Compute building height from height or floor attributes.
+function resolveFeatureHeight(feature: GeoFeature): { height: number; estimated: boolean } {
+  const props = feature.properties ?? {}
+  const tags = (props.tags ?? {}) as Record<string, unknown>
+  const direct =
+    toNumber(props.height) ??
+    toNumber(tags.height) ??
+    toNumber(props['building:height']) ??
+    toNumber(tags['building:height']) ??
+    toNumber(props.height_m)
+  if (direct !== null && direct > 0) return { height: direct, estimated: false }
+  const levels =
+    toNumber(props['building:levels']) ??
+    toNumber(tags['building:levels']) ??
+    toNumber(props.levels) ??
+    toNumber(props.floors)
+  if (levels !== null && levels > 0) return { height: levels * 3.2, estimated: false }
+  return { height: 12, estimated: true }
 }
 
-// Create a building material with color based on feature index
-function createBuildingMaterial(index: number): THREE.MeshStandardMaterial {
-  const colors = [
-    '#2d2d2d', // dark gray
-    '#3a3a3a',
-    '#474747',
-    '#555555',
-    '#636363',
-    '#717171', // light gray
-  ]
-  return new THREE.MeshStandardMaterial({
-    color: colors[index % colors.length],
-    roughness: 0.55,
-    metalness: 0.12,
-  })
+// Detect features that are building footprints.
+function isBuildingFeature(feature: GeoFeature): boolean {
+  const category = categoryOf(feature).toLowerCase()
+  if (category.includes('building')) return true
+  const props = feature.properties ?? {}
+  const tags = (props.tags ?? {}) as Record<string, unknown>
+  const buildingTag = String(tags.building ?? props.building ?? '').toLowerCase()
+  if (buildingTag && buildingTag !== 'no') return true
+  if (props['building:levels'] != null || tags['building:levels'] != null) return true
+  if (props.floors != null || props.height != null) return true
+  return false
 }
 
-// Create a 2D shape from ring points for building footprint
-function createBuildingShape(ring: THREE.Vector2[]): THREE.Shape {
-  const shape = new THREE.Shape()
-  // Add the outer ring points to close the shape
-  for (let i = 0; i < ring.length; i += 1) {
-    const v = ring[i]
-    const isClose = i === ring.length - 1
-    if (isClose) {
-      shape.lineTo(v.x, v.y)
-    } else {
-      shape.moveTo(v.x, v.y)
-    }
-  }
-  return shape
-}
-
-// Extrude a 2D shape into 3D (top-down extrusion, then rotate)
-function topDownExtrude(shape: THREE.Shape, depth: number): THREE.ExtrudeGeometry {
-  const geometry = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false })
-  // Rotate -90 degrees so extrusion goes upward from top-down shape
-  geometry.rotateX(-Math.PI / 2)
-  return geometry
-}
-
-// Get 3D positions for line points based on coordinates and height
-function linePositions(coords: unknown, view: SceneView, y: number): THREE.Vector3[] {
-  if (!Array.isArray(coords)) return []
-  const points: THREE.Vector3[] = []
-  for (const item of coords) {
+// Convert GeoJSON ring positions to Cesium Cartesian3 points.
+function ringToCartesians(ring: unknown): Cesium.Cartesian3[] {
+  if (!Array.isArray(ring)) return []
+  const flat: number[] = []
+  for (const item of ring) {
     if (!isCoord(item)) continue
-    const p = view.project(item[0], item[1])
-    // Skip duplicate consecutive points
-    if (points.length) {
-      const prev = points[points.length - 1]
-      if (Math.abs(prev.x - p.x) < 0.01 && Math.abs(prev.z - p.z) < 0.01) continue
+    const [lon, lat] = item
+    if (!validLonLat(lon, lat)) continue
+    flat.push(lon, lat)
+  }
+  if (flat.length < 6) return []
+  return Cesium.Cartesian3.fromDegreesArray(flat)
+}
+
+// Convert GeoJSON line positions to Cesium Cartesian3 points.
+function lineToCartesians(coords: unknown): Cesium.Cartesian3[] {
+  return ringToCartesians(coords)
+}
+
+// Build the info card data for a feature (building or other feature).
+function buildFeatureInfo(feature: GeoFeature, index: number): FeatureInfoCard {
+  const props = feature.properties ?? {}
+  const category = categoryOf(feature)
+  const center = geometryCenter(feature)
+  const { height, estimated } = resolveFeatureHeight(feature)
+  const tags = (props.tags ?? {}) as Record<string, unknown>
+  const levels =
+    toNumber(props['building:levels']) ??
+    toNumber(tags['building:levels']) ??
+    toNumber(props.levels) ??
+    toNumber(props.floors)
+  const rows: Array<[string, string]> = [
+    ['Building ID', String(feature.id ?? props.id ?? `feature-${index}`)],
+    ['Name', featureTitle(feature)],
+    ['Type', category],
+    ['Height', `${height.toFixed(1)} m${estimated ? ' (estimated)' : ''}`],
+    ['Coordinates', center ? `${center[1].toFixed(6)}, ${center[0].toFixed(6)}` : 'Not available'],
+    ['Floors', levels !== null ? String(levels) : 'Not available'],
+  ]
+  // Add remaining metadata fields.
+  for (const [key, value] of Object.entries(props)) {
+    if (['name', 'title', 'category', 'height', 'height_m', 'floors', 'levels', 'building:levels'].includes(key)) {
+      continue
     }
-    points.push(new THREE.Vector3(p.x, y, p.z))
+    const text = typeof value === 'object' ? JSON.stringify(value) : String(value ?? '—')
+    if (text.length > 160) continue
+    rows.push([key, text])
+  }
+  return { kind: 'feature', title: featureTitle(feature), subtitle: category, rows }
+}
+
+// Build info card data for a cat.
+function buildCatInfo(cat: CatTrack): CatInfoCard {
+  const rows: Array<[string, string]> = [
+    ['Cat ID', cat.id],
+    ['Name', cat.name || cat.id],
+    ['Latitude', cat.lat.toFixed(6)],
+    ['Longitude', cat.lon.toFixed(6)],
+    ['Status', cat.status],
+    ['Last updated', cat.lastUpdated ?? 'Not available'],
+    ['Speed', cat.speed !== undefined ? `${cat.speed.toFixed(1)} m/s` : 'Not available'],
+    ['Direction', cat.heading !== undefined ? `${cat.heading.toFixed(0)}°` : 'Not available'],
+    ['Tracking history', `${cat.history?.length ?? 0} points`],
+  ]
+  return { kind: 'cat', title: cat.name || cat.id, subtitle: `Cat · ${cat.status}`, rows }
+}
+
+// Derive cat records from features that carry tracking properties.
+function deriveCatsFromFeatures(features: GeoFeature[]): CatTrack[] {
+  const cats: CatTrack[] = []
+  for (const feature of features) {
+    const props = feature.properties ?? {}
+    const category = categoryOf(feature).toLowerCase()
+    const kind = String(props.kind ?? props.entity_type ?? props.tracking_type ?? '').toLowerCase()
+    const isCat =
+      category === 'cat' ||
+      category === 'cats' ||
+      category === 'cat_tracking' ||
+      kind === 'cat' ||
+      props.cat_id != null
+    if (!isCat) continue
+    const point = geometryCenter(feature)
+    const lat = toNumber(props.lat) ?? toNumber(props.latitude) ?? point?.[1] ?? null
+    const lon = toNumber(props.lon) ?? toNumber(props.longitude) ?? point?.[0] ?? null
+    if (lat === null || lon === null || !validLonLat(lon, lat)) continue
+    const id = String(props.cat_id ?? props.id ?? feature.id ?? `cat-${cats.length}`)
+    const rawStatus = String(props.status ?? props.tracking_status ?? '').toLowerCase()
+    const status = rawStatus === 'active' || rawStatus === 'inactive' || rawStatus === 'unavailable' ? rawStatus : 'active'
+    const rawHistory = Array.isArray(props.history) ? props.history : Array.isArray(props.track) ? props.track : []
+    const history: CatTrackPoint[] = []
+    for (const item of rawHistory) {
+      if (!item || typeof item !== 'object') continue
+      const row = item as Record<string, unknown>
+      const hLat = toNumber(row.lat) ?? toNumber(row.latitude)
+      const hLon = toNumber(row.lon) ?? toNumber(row.longitude)
+      if (hLat === null || hLon === null || !validLonLat(hLon, hLat)) continue
+      history.push({
+        lat: hLat,
+        lon: hLon,
+        timestamp: typeof row.timestamp === 'string' ? row.timestamp : undefined,
+        altitude: toNumber(row.altitude) ?? undefined,
+      })
+    }
+    cats.push({
+      id,
+      name: typeof props.name === 'string' && props.name.trim() ? props.name : String(props.cat_name ?? id),
+      lat,
+      lon,
+      status,
+      lastUpdated: typeof props.last_updated === 'string' ? props.last_updated : typeof props.updated_at === 'string' ? props.updated_at : undefined,
+      speed: toNumber(props.speed) ?? undefined,
+      heading: toNumber(props.heading) ?? toNumber(props.direction) ?? undefined,
+      history,
+    })
+  }
+  return cats
+}
+
+// Merge explicit cat records with feature-derived records, without duplicates.
+function mergeCats(explicit: CatTrack[], features: GeoFeature[]): CatTrack[] {
+  const map = new Map<string, CatTrack>()
+  for (const cat of explicit) {
+    if (validLonLat(cat.lon, cat.lat)) map.set(cat.id, cat)
+  }
+  for (const cat of deriveCatsFromFeatures(features)) {
+    if (!map.has(cat.id)) map.set(cat.id, cat)
+  }
+  return Array.from(map.values())
+}
+
+// Build trail positions from recorded history plus the current position.
+function trailPositions(cat: CatTrack): Cesium.Cartesian3[] {
+  const points: Cesium.Cartesian3[] = []
+  for (const item of cat.history ?? []) {
+    if (!validLonLat(item.lon, item.lat)) continue
+    points.push(Cesium.Cartesian3.fromDegrees(item.lon, item.lat, item.altitude ?? 6))
+  }
+  if (validLonLat(cat.lon, cat.lat)) {
+    points.push(Cesium.Cartesian3.fromDegrees(cat.lon, cat.lat, 6))
   }
   return points
 }
 
-// Add a pin marker at a feature location (for Point geometries)
-function addPin(
-  group: THREE.Group,
-  p: { x: number; z: number },
-  index: number,
-  view: SceneView,
-  color: string,
-  isSelected: boolean
-) {
-  const u = view.unit
-  // Selected pins are taller
-  const height = u * (isSelected ? 3 : 2.2)
-  const radius = u * (isSelected ? 0.4 : 0.3)
-  // Black pins for 'other' category, colored otherwise
-  const pinColor = color === 'other' ? '#000000' : color
-  const material = new THREE.MeshStandardMaterial({
-    color: pinColor,
-    roughness: 0.55,
-    metalness: 0.12,
-  })
-  const pin = new THREE.Group()
-  pin.position.set(p.x, 0, p.z)
-  pin.userData.featureIndex = index
-
-  // Cone on top of pin
-  const cone = new THREE.Mesh(
-    new THREE.ConeGeometry(radius, height * 0.6, 18),
-    material
-  )
-  cone.rotation.x = Math.PI // Flip cone to point upward
-  cone.position.y = height * 0.6 / 2
-  cone.castShadow = true
-  cone.userData.featureIndex = index
-
-  // Sphere head on top of cone
-  const head = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 1.35, 18, 14),
-    material
-  )
-  head.position.y = height * 0.6 + radius * 0.6
-  head.castShadow = true
-  head.userData.featureIndex = index
-
-  // Base ring around bottom
-  const base = new THREE.Mesh(
-    new THREE.RingGeometry(radius * 1.1, radius * 1.4, 24),
-    new THREE.MeshBasicMaterial({ color: '#000000', side: THREE.DoubleSide })
-  )
-  base.rotation.x = -Math.PI / 2
-  base.position.y = 0.1
-  base.castShadow = true
-
-  pin.add(cone, head, base)
-
-  // Add selection ring when feature is selected
-  if (isSelected) {
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(radius * 2.2, radius * 2.9, 28),
-      new THREE.MeshBasicMaterial({ color: '#000000', side: THREE.DoubleSide })
-    )
-    ring.rotation.x = -Math.PI / 2
-    ring.position.y = height + 0.2
-    ring.userData.featureIndex = index
-    pin.add(ring)
-  }
-
-  group.add(pin)
-}
-
-// Add a line (tube) between points for LineString/MultiLineString geometries
-function addLine(
-  group: THREE.Group,
-  points: THREE.Vector3[],
-  index: number,
-  view: SceneView,
-  color: string,
-  isSelected: boolean,
-  materialCache: Map<string, THREE.MeshStandardMaterial>
-) {
-  if (points.length < 2) return // Need at least 2 points for a line
-  // Use straight line for 2 points, curve for more
-  const curve =
-    points.length === 2
-      ? new THREE.LineCurve3(points[0], points[1])
-      : new THREE.CatmullRomCurve3(points, false, 'catmullrom', 0.12)
-  // Selected lines are thicker
-  const radius = view.unit * (isSelected ? 0.22 : 0.13)
-  const segments = Math.min(240, Math.max(24, points.length * 6))
-  const geometry = new THREE.TubeGeometry(curve, segments, radius, 8, false)
-  // Choose material color based on selection state
-  const key = `${isSelected ? '#000000' : color}`
-  let material = materialCache.get(key)
-  if (!material) {
-    material = new THREE.MeshStandardMaterial({
-      color: isSelected ? '#000000' : color,
-      roughness: 0.5,
-      metalness: 0.1,
-    })
-    materialCache.set(key, material)
-  }
-  const mesh = new THREE.Mesh(geometry, material)
-  mesh.castShadow = true
-  mesh.receiveShadow = true
-  mesh.userData.featureIndex = index
-  group.add(mesh)
-}
-
-// Add a polygon (building) with height extrusion and optional holes
-function addPolygon(
-  group: THREE.Group,
-  ring: unknown,
-  holes: unknown[],
-  index: number,
-  view: SceneView,
-  color: string,
-  isSelected: boolean
-) {
-  if (!Array.isArray(ring)) return
-  // Convert ring coordinates to THREE.Vector2 points (top-down projection)
-  const threeRing: THREE.Vector2[] = []
-  for (const item of ring) {
-    if (!isCoord(item)) continue
-    const p = view.project(item[0], item[1])
-    threeRing.push(new THREE.Vector2(p.x, -p.z)) // Negate z for Three.js coordinate system
-  }
-  if (threeRing.length < 3) return // Need at least 3 points for a polygon
-  const shape = createBuildingShape(threeRing)
-
-  // Process holes (inner cutouts) from polygon metadata
-  for (const holeRing of holes) {
-    if (!Array.isArray(holeRing)) continue
-    const holeCoords: THREE.Vector2[] = []
-    for (const item of holeRing) {
-      if (!isCoord(item)) continue
-      const p = view.project(item[0], item[1])
-      holeCoords.push(new THREE.Vector2(p.x, -p.z))
-    }
-    if (holeCoords.length >= 3) {
-      // Create a Path object for the hole and add to shape
-      const holePath = new THREE.Path(holeCoords)
-      shape.holes.push(holePath)
-    }
-  }
-
-  // Height variation: buildings vary in height based on feature index
-  // Formula: 0.85 to 1.6 times the base unit, creating diverse skyline
-  const variation = 0.85 + (hashText(String(index)) % 5) * 0.15 // 0.85 to 1.6
-  const height = view.unit * variation * (isSelected ? 2.5 : 1.5)
-
-  // Use category color if available, otherwise use index-based material
-  const materialColor = color !== 'other' && color.length > 0 ? color : undefined
-  const material = materialColor
-    ? new THREE.MeshStandardMaterial({
-        color: materialColor,
-        roughness: 0.55,
-        metalness: 0.12,
-      })
-    : createBuildingMaterial(index)
-  const geometry = topDownExtrude(shape, height)
-  const mesh = new THREE.Mesh(geometry, material)
-  mesh.position.y = height / 2 // Center mesh on ground
-  mesh.castShadow = true
-  mesh.receiveShadow = true
-  mesh.userData.featureIndex = index
-
-  // Add edge outlines around the building
-  const edgeColor = isSelected ? '#000000' : '#ffffff'
-  const edgeMaterial = new THREE.LineBasicMaterial({
-    color: edgeColor,
-    transparent: true,
-    opacity: isSelected ? 1 : 0.8,
-  })
-  // EdGeometry extracts wireframe from the mesh geometry
-  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 30), edgeMaterial)
-  edges.userData.featureIndex = index
-  edges.raycast = () => undefined // Disable raycasting on edges
-  mesh.add(edges) // Edges are child of mesh
-
-  group.add(mesh)
-}
-
-// Build all feature meshes (buildings, pins, lines) into a scene group
-function buildFeatures(
+// Fly the camera to fit all features, or to the center/fallback location.
+function flyToData(
+  viewer: Cesium.Viewer,
   features: GeoFeature[],
-  layers: Layer[],
-  visibleLayers: Record<string, boolean>,
-  selected: GeoFeature | null,
-  view: SceneView
-): THREE.Group {
-  const root = new THREE.Group()
-  // Determine which layers are visible
-  const visible = new Set(
-    layers.filter((layer) => visibleLayers[layer.id] !== false).map((layer) => layer.id)
-  )
-  const selectedIndex = selected ? features.indexOf(selected) : -1
-  const materialCache = new Map<string, THREE.MeshStandardMaterial>() // Cache line materials
-
-  features.forEach((feature, index) => {
-    const category = String(feature.properties?.category ?? 'other')
-    // Skip features in hidden layers
-    if (visible.size > 0 && !visible.has(category)) return
-    const geometry = feature.geometry
-    if (!geometry) return
-    const color = categoryColor(category)
-    const isSelected = index === selectedIndex
-    const coords = geometry.coordinates
-
-    // Handle different geometry types
-    if (geometry.type === 'Point' && isCoord(coords)) {
-      addPin(root, view.project(coords[0], coords[1]), index, view, color, isSelected)
-      return
-    }
-
-    if (geometry.type === 'MultiPoint' && Array.isArray(coords)) {
-      coords.forEach((item) => {
-        if (isCoord(item)) addPin(root, view.project(item[0], item[1]), index, view, color, isSelected)
-      })
-      return
-    }
-
-    if (geometry.type === 'LineString') {
-      addLine(
-        root,
-        linePositions(coords, view, view.unit * 0.15),
-        index,
-        view,
-        color,
-        isSelected,
-        materialCache
-      )
-      return
-    }
-
-    if (geometry.type === 'MultiLineString' && Array.isArray(coords)) {
-      coords.forEach((line) => {
-        addLine(
-          root,
-          linePositions(line, view, view.unit * 0.15),
-          index,
-          view,
-          color,
-          isSelected,
-          materialCache
-        )
-      })
-      return
-    }
-
-    if (geometry.type === 'Polygon' && Array.isArray(coords)) {
-      addPolygon(root, coords[0], coords.slice(1), index, view, color, isSelected)
-      return
-    }
-
-    if (geometry.type === 'MultiPolygon' && Array.isArray(coords)) {
-      coords.forEach((polygon) => {
-        if (!Array.isArray(polygon)) return
-        addPolygon(root, polygon[0], polygon.slice(1), index, view, color, isSelected)
-      })
-    }
-  })
-
-  return root
-}
-
-// Build grayscale OSM tile ground base
-function buildGround(view: SceneView, renderer: THREE.WebGLRenderer, isCurrent: () => boolean): THREE.Group {
-  const group = new THREE.Group()
-  group.userData.ownsTextures = true
-
-  // Base plane - light gray color
-  const baseSize = view.viewSpan * 6
-  const base = new THREE.Mesh(
-    new THREE.PlaneGeometry(baseSize, baseSize),
-    new THREE.MeshStandardMaterial({ color: '#f5f5f5', roughness: 0.9, metalness: 0 })
-  )
-  base.rotation.x = -Math.PI / 2 // Lay flat on ground
-  base.position.y = -2 // Slightly below origin
-  base.receiveShadow = true
-  group.add(base)
-
-  // Grid helper for scale reference
-  const grid = new THREE.GridHelper(view.viewSpan * 4, 40, '#e0e0e0', '#f0f0f0')
-  grid.position.y = -1.9
-  grid.material.opacity = 0.6
-  grid.material.transparent = true
-  group.add(grid)
-
-  // Load 3x3 grid of OSM tiles for grayscale ground base
-  const cosLat = Math.cos((view.anchorLat * Math.PI) / 180)
-  const targetTileSpan = view.viewSpan * 0.8
-  // Calculate zoom level based on view span and latitude
-  const zoom = Math.max(
-    3,
-    Math.min(MAX_TILE_ZOOM, Math.floor(Math.log2((EARTH_CIRCUMFERENCE * cosLat) / targetTileSpan)))
-  )
-  const tiles = 2 ** zoom // Total tiles at this zoom level
-  // Calculate tile position in the grid
-  const tileX = Math.floor(((view.anchorLon + 180) / 360) * tiles)
-  const latRad = (view.anchorLat * Math.PI) / 180
-  const tileY = Math.floor(
-    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * tiles
-  )
-
-  const GRID = 3 // 3x3 tile grid
-  const canvasSize = 256 * GRID
-  const canvas = document.createElement('canvas')
-  canvas.width = canvasSize
-  canvas.height = canvasSize
-  const ctx = canvas.getContext('2d')
-
-  // Compute geographic bounds of the tile grid
-  const west = ((tileX - 1) / tiles) * 360 - 180
-  const leftTile = tileX - 1
-  const topTile = tileY - 1
-  const east = ((tileX - 1 + GRID) / tiles) * 360 - 180
-  // Convert Web Mercator y-coordinate to latitude
-  const north = (Math.atan(Math.sinh(Math.PI * (1 - (2 * topTile) / tiles))) * 180) / Math.PI
-  const south = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (topTile + GRID)) / tiles))) * 180) / Math.PI
-
-  const xw = view.project(west, view.anchorLat).x
-  const xe = view.project(east, view.anchorLat).x
-  const zn = view.project(view.anchorLon, north).z
-  const zs = view.project(view.anchorLon, south).z
-
-  if (ctx) {
-    let pending = GRID * GRID // Total tiles to load
-    let loaded = 0
-    let added = false
-    const finish = () => {
-      pending -= 1
-      if (pending > 0) return // Still waiting for more tiles
-      if (added || loaded === 0 || !isCurrent()) return // Skip if view changed
-      added = true
-      const texture = new THREE.CanvasTexture(canvas)
-      texture.colorSpace = THREE.SRGBColorSpace
-      texture.anisotropy = renderer.capabilities.getMaxAnisotropy()
-      const width = Math.abs(xe - xw)
-      const depth = Math.abs(zs - zn)
-      const plane = new THREE.Mesh(
-        new THREE.PlaneGeometry(width, depth),
-        new THREE.MeshStandardMaterial({ map: texture, roughness: 1, metalness: 0 })
-      )
-      plane.rotation.x = -Math.PI / 2
-      plane.position.set((xw + xe) / 2, -1, (zn + zs) / 2)
-      plane.receiveShadow = true
-      group.add(plane)
-    }
-
-    for (let row = 0; row < GRID; row += 1) {
-      for (let col = 0; col < GRID; col += 1) {
-        const image = new Image()
-        image.crossOrigin = 'anonymous'
-        image.onload = () => {
-          if (isCurrent() && !added) {
-            // Apply grayscale filter with contrast enhancement
-            ctx.filter = 'grayscale(1) contrast(1.08)'
-            ctx.drawImage(image, col * 256, row * 256, 256, 256)
-            loaded += 1
-          }
-          finish()
-        }
-        image.onerror = finish // Stop if tile fails to load
-        // OSM tile URL format: {z}/{x}/{y}.png
-        image.src = `https://tile.openstreetmap.org/${zoom}/${leftTile + col}/${topTile + row}.png`
-      }
-    }
+  center: Center | null,
+  duration: number,
+) {
+  viewer.trackedEntity = undefined
+  const bounds = geojsonBounds(features)
+  let west = DEFAULT_CENTER.lon - 0.02
+  let south = DEFAULT_CENTER.lat - 0.015
+  let east = DEFAULT_CENTER.lon + 0.02
+  let north = DEFAULT_CENTER.lat + 0.015
+  if (bounds) {
+    west = bounds[0][0]
+    south = bounds[0][1]
+    east = bounds[1][0]
+    north = bounds[1][1]
+  } else if (center) {
+    west = center.lon - 0.02
+    south = center.lat - 0.015
+    east = center.lon + 0.02
+    north = center.lat + 0.015
   }
-
-  return group
+  // Expand very small rectangles so the camera does not get too close.
+  const minSpan = 0.004
+  if (east - west < minSpan) {
+    const mid = (east + west) / 2
+    west = mid - minSpan / 2
+    east = mid + minSpan / 2
+  }
+  if (north - south < minSpan) {
+    const mid = (north + south) / 2
+    south = mid - minSpan / 2
+    north = mid + minSpan / 2
+  }
+  const rectangle = Cesium.Rectangle.fromDegrees(west, south, east, north)
+  const sphere = Cesium.BoundingSphere.fromRectangle3D(rectangle, viewer.scene.globe.ellipsoid)
+  const range = Math.max(sphere.radius * 2.2, 350)
+  viewer.camera.flyToBoundingSphere(sphere, {
+    duration,
+    offset: new Cesium.HeadingPitchRange(
+      Cesium.Math.toRadians(15),
+      Cesium.Math.toRadians(-45),
+      range,
+    ),
+  })
 }
 
-// Main Map3DPanel component
+// Return the display color for a cat billboard by status.
+function catStatusColor(status: CatTrack['status']): Cesium.Color {
+  if (status === 'active') return Cesium.Color.WHITE
+  if (status === 'inactive') return Cesium.Color.WHITE.withAlpha(0.55)
+  return Cesium.Color.WHITE.withAlpha(0.25)
+}
+
+// Main CesiumJS 3D panel component.
 export default function Map3DPanel({
   features,
   layers,
@@ -541,245 +350,759 @@ export default function Map3DPanel({
   center,
   selected,
   onSelect,
+  cats,
 }: Map3DPanelProps) {
-  const mountRef = useRef<HTMLDivElement>(null)
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
-  const sceneRef = useRef<THREE.Scene | null>(null)
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
-  const controlsRef = useRef<OrbitControls | null>(null)
-  const sunRef = useRef<THREE.DirectionalLight | null>(null)
-  const featureGroupRef = useRef<THREE.Group | null>(null)
-  const groundGroupRef = useRef<THREE.Group | null>(null)
-  const groundKeyRef = useRef('')
+  const wrapperRef = useRef<HTMLDivElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
+  const viewerRef = useRef<Cesium.Viewer | null>(null)
+  const featureDsRef = useRef<Cesium.CustomDataSource | null>(null)
+  const catDsRef = useRef<Cesium.CustomDataSource | null>(null)
+  const osmLayerRef = useRef<Cesium.ImageryLayer | null>(null)
+  const satelliteLayerRef = useRef<Cesium.ImageryLayer | null>(null)
+  const googleTilesetRef = useRef<Cesium.Cesium3DTileset | null>(null)
+  const osmBuildingsRef = useRef<Cesium.Cesium3DTileset | null>(null)
+  const featureByEntityIdRef = useRef<Map<string, GeoFeature>>(new Map())
+  const catIdByEntityRef = useRef<Map<string, string>>(new Map())
+  const catRuntimeRef = useRef<Map<string, CatRuntime>>(new Map())
   const fitKeyRef = useRef('')
-  const groundTokenRef = useRef(0)
   const onSelectRef = useRef(onSelect)
   const featuresRef = useRef(features)
+  const centerRef = useRef(center)
+  const catListRef = useRef<CatTrack[]>([])
   onSelectRef.current = onSelect
   featuresRef.current = features
+  centerRef.current = center
 
+  // UI state for controls and overlays.
+  const [ready, setReady] = useState(false)
+  const [infoCard, setInfoCard] = useState<InfoCard | null>(null)
+  const [selectedCatId, setSelectedCatId] = useState<string | null>(null)
+  const [tilesLoading, setTilesLoading] = useState(true)
+  const [tilesetLoading, setTilesetLoading] = useState(false)
+  const [satelliteOn, setSatelliteOn] = useState(false)
+  const [buildingsOn, setBuildingsOn] = useState(true)
+  const [catsOn, setCatsOn] = useState(true)
+  const [historyOn, setHistoryOn] = useState(true)
+  const [followCat, setFollowCat] = useState(false)
+  const [terrainOn, setTerrainOn] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
+  const [sceneError, setSceneError] = useState<string | null>(null)
+
+  const googleKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY
+  const ionToken = import.meta.env.VITE_CESIUM_ION_TOKEN
+  const hasIonToken = Boolean(ionToken)
+
+  // Merge real cat tracking records from props and feature properties.
+  const catList = useMemo(() => mergeCats(cats ?? [], features), [cats, features])
+  catListRef.current = catList
+
+  const selectedCat = selectedCatId ? catList.find((cat) => cat.id === selectedCatId) ?? null : null
+  const activeInfo: InfoCard | null = selectedCat ? buildCatInfo(selectedCat) : infoCard
+
+  // Create the Cesium viewer once and clean it up on unmount.
   useEffect(() => {
-    const mount = mountRef.current
-    if (!mount) return
+    const container = containerRef.current
+    if (!container) return
+    let viewer: Cesium.Viewer
+    let destroyed = false
 
-    const scene = new THREE.Scene()
-    scene.background = new THREE.Color('#f2f2f2') // Light gray background
+    try {
+      if (ionToken) Cesium.Ion.defaultAccessToken = ionToken
+      const osmProvider = new Cesium.UrlTemplateImageryProvider({
+        url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+        credit: '© OpenStreetMap contributors',
+        maximumLevel: 19,
+      })
+      const baseLayer = new Cesium.ImageryLayer(osmProvider)
+      baseLayer.saturation = 0
+      baseLayer.contrast = 1.08
 
-    const camera = new THREE.PerspectiveCamera(55, 1, 1, 100000)
-    // Position camera for good overview view
-    camera.position.set(2000, 2200, 2200)
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-    renderer.shadowMap.enabled = true
-    // Use PCF soft shadows for depth perception
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
-    mount.appendChild(renderer.domElement)
-
-    // Hemisphere light for ambient fill
-    const hemi = new THREE.HemisphereLight(0xffffff, 0xb8b8b8, 1.2)
-    scene.add(hemi)
-
-    // Sun light for directional shading and shadows
-    const sun = new THREE.DirectionalLight(0xffffff, 2.6)
-    sun.position.set(1000, 2600, 1200)
-    sun.castShadow = true
-    // Configure shadow map quality and bias
-    sun.shadow.mapSize.set(2048, 2048)
-    sun.shadow.bias = -0.0008
-    sun.shadow.radius = 4
-    scene.add(sun)
-    scene.add(sun.target) // Make light affect both sides
-
-    const controls = new OrbitControls(camera, renderer.domElement)
-    // Enable damping for smooth inertial movement
-    controls.enableDamping = true
-    controls.dampingFactor = 0.09
-    // Limit vertical rotation (keep camera above ground)
-    controls.maxPolarAngle = Math.PI / 2 - 0.04
-    controls.minPolarAngle = 0.12
-    controls.screenSpacePanning = false
-
-    rendererRef.current = renderer
-    sceneRef.current = scene
-    cameraRef.current = camera
-    controlsRef.current = controls
-    sunRef.current = sun
-
-    // Handle window resize
-    const resize = () => {
-      const width = mount.clientWidth || 1
-      const height = mount.clientHeight || 1
-      camera.aspect = width / height
-      camera.updateProjectionMatrix()
-      renderer.setSize(width, height, false)
+      viewer = new Cesium.Viewer(container, {
+        baseLayer,
+        baseLayerPicker: false,
+        geocoder: false,
+        homeButton: false,
+        sceneModePicker: false,
+        navigationHelpButton: false,
+        animation: false,
+        timeline: false,
+        fullscreenButton: false,
+        infoBox: false,
+        selectionIndicator: false,
+        shouldAnimate: true,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown WebGL error'
+      setSceneError(`3D view could not start. WebGL may be unavailable. ${message}`)
+      setTilesLoading(false)
+      return
     }
-    resize()
-    const resizeObserver = new ResizeObserver(resize)
-    resizeObserver.observe(mount)
 
-    // Set up raycasting for feature click selection
-    const raycaster = new THREE.Raycaster()
-    const pointer = new THREE.Vector2()
-    let downX = 0
-    let downY = 0
+    viewerRef.current = viewer
+    setReady(true)
 
-    // Pick feature at click coordinates
-    const pick = (event: PointerEvent): GeoFeature | null => {
-      const group = featureGroupRef.current
-      if (!group) return null
-      const rect = renderer.domElement.getBoundingClientRect()
-      // Normalize cursor to [-1, 1] range
-      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
-      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
-      raycaster.setFromCamera(pointer, camera)
-      const hits = raycaster.intersectObjects(group.children, true)
-      const current = featuresRef.current
-      // Walk up the object hierarchy to find feature index
-      for (const hit of hits) {
-        let node: THREE.Object3D | null = hit.object
-        while (node) {
-          const index = node.userData?.featureIndex
-          if (typeof index === 'number' && current[index]) return current[index]
-          node = node.parent
-        }
+    // Keep the OSM base layer and add a satellite imagery layer (off by default).
+    const osmLayer = viewer.imageryLayers.get(0)
+    osmLayerRef.current = osmLayer
+    const satelliteLayer = viewer.imageryLayers.addImageryProvider(
+      new Cesium.UrlTemplateImageryProvider({
+        url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        credit: 'Esri, Maxar, Earthstar Geographics',
+        maximumLevel: 19,
+      }),
+    )
+    satelliteLayer.show = false
+    satelliteLayerRef.current = satelliteLayer
+
+    // Add data sources for GeoJSON features and cat tracking.
+    const featureDs = new Cesium.CustomDataSource('sm-features')
+    const catDs = new Cesium.CustomDataSource('sm-cats')
+    void viewer.dataSources.add(featureDs)
+    void viewer.dataSources.add(catDs)
+    featureDsRef.current = featureDs
+    catDsRef.current = catDs
+
+    // Track globe tile loading for the loading indicator.
+    let previousLoading = false
+    setTilesLoading(true)
+    const removeProgress = viewer.scene.globe.tileLoadProgressEvent.addEventListener((count: number) => {
+      const loading = count > 0
+      if (loading !== previousLoading) {
+        previousLoading = loading
+        setTilesLoading(loading)
       }
-      return null
+    })
+    const safetyTimer = window.setTimeout(() => setTilesLoading(false), 8000)
+
+    // Load Google Photorealistic 3D Tiles when a Google API key is configured.
+    if (googleKey) {
+      setTilesetLoading(true)
+      void Cesium.createGooglePhotorealistic3DTileset({ key: googleKey })
+        .then((tileset) => {
+          if (destroyed) {
+            tileset.destroy()
+            return
+          }
+          viewer.scene.primitives.add(tileset)
+          googleTilesetRef.current = tileset
+          setTilesetLoading(false)
+        })
+        .catch((error: unknown) => {
+          if (destroyed) return
+          setTilesetLoading(false)
+          const message = error instanceof Error ? error.message : String(error)
+          setSceneError(`Photorealistic 3D tiles are not available. ${message}`)
+        })
+    } else if (ionToken) {
+      // Fall back to Cesium OSM Buildings when an ion token is configured.
+      setTilesetLoading(true)
+      void Cesium.createOsmBuildingsAsync()
+        .then((tileset) => {
+          if (destroyed) {
+            tileset.destroy()
+            return
+          }
+          viewer.scene.primitives.add(tileset)
+          osmBuildingsRef.current = tileset
+          setTilesetLoading(false)
+        })
+        .catch((error: unknown) => {
+          if (destroyed) return
+          setTilesetLoading(false)
+          const message = error instanceof Error ? error.message : String(error)
+          setSceneError(`OSM 3D buildings are not available. ${message}`)
+        })
     }
 
-    // Mouse down tracking for drag detection
-    const handleDown = (event: PointerEvent) => {
-      downX = event.clientX
-      downY = event.clientY
-    }
-    // Handle click (short press = selection)
-    const handleUp = (event: PointerEvent) => {
-      if (event.button !== 0) return // Only left clicks
-      // Ignore if drag distance > 6px (treated as drag, not click)
-      if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) return
-      onSelectRef.current(pick(event))
-    }
-    // Change cursor on hover
-    const handleMove = (event: PointerEvent) => {
-      renderer.domElement.style.cursor = pick(event) ? 'pointer' : 'grab'
-    }
+    // Click picking for buildings and cats.
+    const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas)
+    handler.setInputAction((movement: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+      if (!viewerRef.current) return
+      const picked = viewer.scene.pick(movement.position)
+      const entity = picked?.id instanceof Cesium.Entity ? picked.id : null
+      if (!entity) {
+        onSelectRef.current(null)
+        setInfoCard(null)
+        setSelectedCatId(null)
+        setFollowCat(false)
+        return
+      }
+      const feature = featureByEntityIdRef.current.get(entity.id)
+      if (feature) {
+        const index = featuresRef.current.indexOf(feature)
+        setSelectedCatId(null)
+        setFollowCat(false)
+        setInfoCard(buildFeatureInfo(feature, index))
+        onSelectRef.current(feature)
+        const isPolygon = feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon'
+        void viewer.flyTo(entity, {
+          duration: 1.2,
+          offset: new Cesium.HeadingPitchRange(
+            Cesium.Math.toRadians(20),
+            Cesium.Math.toRadians(-40),
+            isPolygon ? 260 : 700,
+          ),
+        })
+        return
+      }
+      const catId = catIdByEntityRef.current.get(entity.id)
+      if (catId) {
+        const cat = catListRef.current.find((item) => item.id === catId)
+        if (!cat) return
+        setInfoCard(null)
+        onSelectRef.current(null)
+        setSelectedCatId(catId)
+        void viewer.flyTo(entity, {
+          duration: 1.2,
+          offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-35), 180),
+        })
+      }
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
-    renderer.domElement.addEventListener('pointerdown', handleDown)
-    renderer.domElement.addEventListener('pointerup', handleUp)
-    renderer.domElement.addEventListener('pointermove', handleMove)
-
-    let frame = 0
-    const loop = () => {
-      controls.update() // Update orbit damping
-      renderer.render(scene, camera)
-      frame = window.requestAnimationFrame(loop)
-    }
-    frame = window.requestAnimationFrame(loop)
+    // Keep fullscreen button state in sync.
+    const onFullscreenChange = () => setFullscreen(Boolean(document.fullscreenElement))
+    document.addEventListener('fullscreenchange', onFullscreenChange)
 
     return () => {
-      window.cancelAnimationFrame(frame)
-      resizeObserver.disconnect()
-      renderer.domElement.removeEventListener('pointerdown', handleDown)
-      renderer.domElement.removeEventListener('pointerup', handleUp)
-      renderer.domElement.removeEventListener('pointermove', handleMove)
-      controls.dispose()
-      if (featureGroupRef.current) {
-        disposeObject(featureGroupRef.current)
-        scene.remove(featureGroupRef.current)
-        featureGroupRef.current = null
-      }
-      if (groundGroupRef.current) {
-        disposeObject(groundGroupRef.current)
-        scene.remove(groundGroupRef.current)
-        groundGroupRef.current = null
-      }
-      renderer.dispose()
-      if (renderer.domElement.parentElement === mount) mount.removeChild(renderer.domElement)
-      rendererRef.current = null
-      sceneRef.current = null
-      cameraRef.current = null
-      controlsRef.current = null
-      sunRef.current = null
-      groundKeyRef.current = ''
+      destroyed = true
+      window.clearTimeout(safetyTimer)
+      removeProgress()
+      handler.destroy()
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      googleTilesetRef.current = null
+      osmBuildingsRef.current = null
+      osmLayerRef.current = null
+      satelliteLayerRef.current = null
+      featureDsRef.current = null
+      catDsRef.current = null
+      featureByEntityIdRef.current.clear()
+      catIdByEntityRef.current.clear()
+      catRuntimeRef.current.clear()
+      viewerRef.current = null
       fitKeyRef.current = ''
+      setReady(false)
+      if (!viewer.isDestroyed()) viewer.destroy()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // Rebuild feature entities when data, layer visibility or selection changes.
   useEffect(() => {
-    const scene = sceneRef.current
-    const camera = cameraRef.current
-    const controls = controlsRef.current
-    const renderer = rendererRef.current
-    const sun = sunRef.current
-    if (!scene || !camera || !controls || !renderer || !sun) return
+    if (!ready) return
+    const ds = featureDsRef.current
+    if (!ds) return
+    ds.entities.removeAll()
+    featureByEntityIdRef.current.clear()
 
-    const view = computeView(features, center)
+    const visible = new Set(
+      layers.filter((layer) => visibleLayers[layer.id] !== false).map((layer) => layer.id),
+    )
+    const selectedIndex = selected ? features.indexOf(selected) : -1
 
-    // Rebuild feature meshes when data changes
-    if (featureGroupRef.current) {
-      disposeObject(featureGroupRef.current)
-      scene.remove(featureGroupRef.current)
+    const addEntity = (id: string, options: Cesium.Entity.ConstructorOptions, feature: GeoFeature) => {
+      const entity = ds.entities.add({ ...options, id })
+      featureByEntityIdRef.current.set(id, feature)
+      return entity
     }
-    const featureGroup = buildFeatures(features, layers, visibleLayers, selected, view)
-    scene.add(featureGroup)
-    featureGroupRef.current = featureGroup
 
-    // Rebuild grayscale tile ground when view area changes
-    const groundKey = `${view.anchorLat.toFixed(5)}|${view.anchorLon.toFixed(5)}|${Math.round(view.viewSpan)}`
-    if (groundKey !== groundKeyRef.current) {
-      groundKeyRef.current = groundKey
-      groundTokenRef.current += 1
-      const token = groundTokenRef.current
-      if (groundGroupRef.current) {
-        disposeObject(groundGroupRef.current)
-        scene.remove(groundGroupRef.current)
+    const addPoint = (lon: number, lat: number, index: number, partKey: string, feature: GeoFeature, category: string, isSelected: boolean) => {
+      if (!validLonLat(lon, lat)) return
+      const baseColor = Cesium.Color.fromCssColorString(categoryColor(category))
+      const name = feature.properties?.name ?? feature.properties?.title
+      const labelText = typeof name === 'string' && name.trim() ? name.trim() : undefined
+      addEntity(
+        `feature-${index}-${partKey}`,
+        {
+          name: featureTitle(feature),
+          position: Cesium.Cartesian3.fromDegrees(lon, lat),
+          point: {
+            pixelSize: isSelected ? 14 : 9,
+            color: isSelected ? Cesium.Color.WHITE : baseColor,
+            outlineColor: isSelected ? Cesium.Color.BLACK : Cesium.Color.WHITE,
+            outlineWidth: 2,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: labelText
+            ? {
+                text: labelText,
+                font: '600 12px Inter, Segoe UI, sans-serif',
+                fillColor: Cesium.Color.BLACK,
+                outlineColor: Cesium.Color.WHITE,
+                outlineWidth: 3,
+                style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+                pixelOffset: new Cesium.Cartesian2(0, -20),
+                heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+                distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 6000),
+                disableDepthTestDistance: Number.POSITIVE_INFINITY,
+              }
+            : undefined,
+        },
+        feature,
+      )
+    }
+
+    const addPolygon = (outerRing: unknown, holes: unknown[], index: number, partKey: string, feature: GeoFeature, category: string, isSelected: boolean) => {
+      const outer = ringToCartesians(outerRing)
+      if (outer.length < 3) return
+      const holeHierarchies = holes
+        .map((hole) => ringToCartesians(hole))
+        .filter((hole) => hole.length >= 3)
+        .map((hole) => new Cesium.PolygonHierarchy(hole))
+      const hierarchy = new Cesium.PolygonHierarchy(outer, holeHierarchies)
+      const flat = FLAT_CATEGORIES.has(category.toLowerCase())
+      const { height } = resolveFeatureHeight(feature)
+      const baseColor = Cesium.Color.fromCssColorString(categoryColor(category))
+      const outlineColor = isSelected ? Cesium.Color.BLACK : Cesium.Color.WHITE
+      const polygon: Cesium.PolygonGraphics.ConstructorOptions = flat
+        ? {
+            hierarchy,
+            height: 0,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            material: isSelected ? Cesium.Color.WHITE.withAlpha(0.75) : baseColor.withAlpha(0.35),
+            outline: true,
+            outlineColor,
+          }
+        : {
+            hierarchy,
+            height: 0,
+            extrudedHeight: isSelected ? height * 1.25 : height,
+            material: isSelected ? Cesium.Color.WHITE : baseColor.withAlpha(0.88),
+            outline: true,
+            outlineColor,
+            outlineWidth: 1.5,
+          }
+      addEntity(
+        `feature-${index}-${partKey}`,
+        {
+          name: featureTitle(feature),
+          polygon,
+        },
+        feature,
+      )
+    }
+
+    const addLine = (coords: unknown, index: number, partKey: string, feature: GeoFeature, category: string, isSelected: boolean) => {
+      const positions = lineToCartesians(coords)
+      if (positions.length < 2) return
+      addEntity(
+        `feature-${index}-${partKey}`,
+        {
+          name: featureTitle(feature),
+          polyline: {
+            positions,
+            width: isSelected ? 6 : 3,
+            material: isSelected
+              ? Cesium.Color.WHITE
+              : Cesium.Color.fromCssColorString(categoryColor(category)),
+            clampToGround: true,
+          },
+        },
+        feature,
+      )
+    }
+
+    features.forEach((feature, index) => {
+      const geometry = feature.geometry
+      if (!geometry) return
+      const category = categoryOf(feature)
+      if (visible.size > 0 && !visible.has(category)) return
+      const isSelected = index === selectedIndex
+      const coords = geometry.coordinates
+
+      if (geometry.type === 'Point' && isCoord(coords)) {
+        addPoint(coords[0], coords[1], index, 'p0', feature, category, isSelected)
+        return
       }
-      const ground = buildGround(view, renderer, () => groundTokenRef.current === token)
-      scene.add(ground)
-      groundGroupRef.current = ground
-    }
+      if (geometry.type === 'MultiPoint' && Array.isArray(coords)) {
+        coords.forEach((item, part) => {
+          if (isCoord(item)) addPoint(item[0], item[1], index, `p${part}`, feature, category, isSelected)
+        })
+        return
+      }
+      if (geometry.type === 'LineString') {
+        addLine(coords, index, 'l0', feature, category, isSelected)
+        return
+      }
+      if (geometry.type === 'MultiLineString' && Array.isArray(coords)) {
+        coords.forEach((line, part) => addLine(line, index, `l${part}`, feature, category, isSelected))
+        return
+      }
+      if (geometry.type === 'Polygon' && Array.isArray(coords)) {
+        addPolygon(coords[0], coords.slice(1), index, 'a0', feature, category, isSelected)
+        return
+      }
+      if (geometry.type === 'MultiPolygon' && Array.isArray(coords)) {
+        coords.forEach((polygon, part) => {
+          if (!Array.isArray(polygon)) return
+          addPolygon(polygon[0], polygon.slice(1), index, `a${part}`, feature, category, isSelected)
+        })
+      }
+    })
 
-    // Fit camera to data bounds when features change
+    // Keep cat-derived features usable as buildings too, but hide them from building layer if needed.
+    if (isBuildingFeature(features[0] ?? { type: 'Feature', geometry: null, properties: {} })) {
+      // No-op; height handling already applied per polygon above.
+    }
+  }, [ready, features, layers, visibleLayers, selected])
+
+  // Sync cat entities and trails without recreating the viewer.
+  useEffect(() => {
+    if (!ready) return
+    const ds = catDsRef.current
+    const viewer = viewerRef.current
+    if (!ds || !viewer) return
+    const now = performance.now()
+    const activeEntityIds = new Set<string>()
+    catIdByEntityRef.current.clear()
+    catRuntimeRef.current.forEach((_runtime, id) => {
+      if (!catList.some((cat) => cat.id === id)) catRuntimeRef.current.delete(id)
+    })
+
+    catList.forEach((cat) => {
+      const entityId = `cat-${cat.id}`
+      const trailId = `cat-trail-${cat.id}`
+      activeEntityIds.add(entityId)
+      activeEntityIds.add(trailId)
+      catIdByEntityRef.current.set(entityId, cat.id)
+      catIdByEntityRef.current.set(trailId, cat.id)
+
+      const target = Cesium.Cartesian3.fromDegrees(cat.lon, cat.lat, 8)
+      const isSelected = selectedCatId === cat.id
+      let runtime = catRuntimeRef.current.get(cat.id)
+      if (!runtime) {
+        runtime = { entity: null, from: target, to: target, start: now }
+        const runtimeRef = runtime
+        runtime.entity = ds.entities.add({
+          id: entityId,
+          position: new Cesium.CallbackProperty(() => {
+            const t = Math.min(1, Math.max(0, (performance.now() - runtimeRef.start) / 900))
+            const ease = t * t * (3 - 2 * t)
+            return Cesium.Cartesian3.lerp(runtimeRef.from, runtimeRef.to, ease, new Cesium.Cartesian3())
+          }, false) as unknown as Cesium.PositionProperty,
+          billboard: {
+            image: CAT_ICON,
+            width: 42,
+            height: 42,
+            verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+            heightReference: Cesium.HeightReference.RELATIVE_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            scale: isSelected ? 1.25 : 1,
+            color: catStatusColor(cat.status),
+          },
+          label: {
+            text: cat.status === 'active' ? cat.name || cat.id : `${cat.name || cat.id} · ${cat.status}`,
+            font: '600 12px Inter, Segoe UI, sans-serif',
+            fillColor: Cesium.Color.BLACK,
+            outlineColor: Cesium.Color.WHITE,
+            outlineWidth: 3,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset: new Cesium.Cartesian2(0, -46),
+            heightReference: Cesium.HeightReference.RELATIVE_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        })
+        catRuntimeRef.current.set(cat.id, runtime)
+      } else {
+        const current = runtime.entity?.position?.getValue(Cesium.JulianDate.now()) as
+          | Cesium.Cartesian3
+          | undefined
+        if (!Cesium.Cartesian3.equalsEpsilon(target, runtime.to, 0.01)) {
+          runtime.from = current
+            ? Cesium.Cartesian3.clone(current, new Cesium.Cartesian3())
+            : runtime.to
+          runtime.to = target
+          runtime.start = now
+        }
+      }
+
+      const entity = runtime.entity
+      if (entity) {
+        if (entity.billboard) {
+          entity.billboard.scale = new Cesium.ConstantProperty(isSelected ? 1.25 : 1)
+          entity.billboard.color = new Cesium.ConstantProperty(catStatusColor(cat.status))
+        }
+        if (entity.label) {
+          entity.label.text = new Cesium.ConstantProperty(
+            cat.status === 'active' ? cat.name || cat.id : `${cat.name || cat.id} · ${cat.status}`,
+          )
+          entity.label.show = new Cesium.ConstantProperty(catsOn)
+        }
+      }
+
+      // Historical movement trail (only when real history points exist).
+      const trail = trailPositions(cat)
+      let trailEntity = ds.entities.getById(trailId)
+      if (trail.length >= 2) {
+        if (!trailEntity) {
+          trailEntity = ds.entities.add({
+            id: trailId,
+            polyline: {
+              positions: trail,
+              width: 3,
+              material: new Cesium.PolylineOutlineMaterialProperty({
+                color: Cesium.Color.WHITE.withAlpha(0.9),
+                outlineColor: Cesium.Color.BLACK,
+                outlineWidth: 1.5,
+              }),
+              clampToGround: false,
+            },
+          })
+        } else if (trailEntity.polyline) {
+          trailEntity.polyline.positions = new Cesium.ConstantProperty(trail)
+        }
+        trailEntity.show = historyOn && catsOn
+      } else if (trailEntity) {
+        trailEntity.show = false
+      }
+    })
+
+    const staleIds: string[] = []
+    ds.entities.values.forEach((entity) => {
+      if (entity.id && !activeEntityIds.has(entity.id)) staleIds.push(entity.id)
+    })
+    staleIds.forEach((id) => ds.entities.removeById(id))
+    ds.show = catsOn
+  }, [ready, catList, selectedCatId, catsOn, historyOn])
+
+  // Switch between monochrome OSM imagery and satellite imagery.
+  useEffect(() => {
+    const osm = osmLayerRef.current
+    const satellite = satelliteLayerRef.current
+    if (osm) osm.show = !satelliteOn
+    if (satellite) satellite.show = satelliteOn
+  }, [satelliteOn])
+
+  // Show or hide building layers (3D tiles and extruded GeoJSON buildings).
+  useEffect(() => {
+    const ds = featureDsRef.current
+    if (ds) ds.show = buildingsOn
+    if (googleTilesetRef.current) googleTilesetRef.current.show = buildingsOn
+    if (osmBuildingsRef.current) osmBuildingsRef.current.show = buildingsOn
+  }, [buildingsOn, ready])
+
+  // Close the info card when the parent clears the selected feature.
+  useEffect(() => {
+    if (!selected) setInfoCard(null)
+  }, [selected])
+
+  // Clear cat selection when the cat is no longer in the data.
+  useEffect(() => {
+    if (selectedCatId && !catList.some((cat) => cat.id === selectedCatId)) {
+      setSelectedCatId(null)
+      setFollowCat(false)
+    }
+  }, [catList, selectedCatId])
+
+  // Follow the selected cat with the camera when the follow mode is on.
+  useEffect(() => {
+    const viewer = viewerRef.current
+    if (!viewer || !ready) return
+    if (!followCat || !selectedCatId) {
+      if (!followCat) viewer.trackedEntity = undefined
+      return
+    }
+    const runtime = catRuntimeRef.current.get(selectedCatId)
+    if (!runtime?.entity) return
+    void viewer.flyTo(runtime.entity, {
+      duration: 1.2,
+      offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-35), 160),
+    })
+  }, [followCat, selectedCatId, ready, catList])
+
+  // Fit the camera when the feature data or center changes.
+  useEffect(() => {
+    if (!ready) return
+    const viewer = viewerRef.current
+    if (!viewer) return
     const bounds = geojsonBounds(features)
     const fitKey = `${bounds ? bounds.flat().join(',') : ''}|${center ? `${center.lat},${center.lon}` : ''}`
-    if (fitKey !== fitKeyRef.current) {
-      fitKeyRef.current = fitKey
-      const span = view.viewSpan
-      // Position camera for optimal view of all features
-      camera.position.set(span * 0.9, span * 1.2, span * 1.1)
-      camera.near = Math.max(1, span * 0.003)
-      camera.far = Math.max(50000, span * 80)
-      camera.updateProjectionMatrix()
-      controls.target.set(0, 0, 0)
-      controls.minDistance = span * 0.15
-      controls.maxDistance = span * 12
-      controls.update()
+    if (fitKey === fitKeyRef.current) return
+    fitKeyRef.current = fitKey
+    flyToData(viewer, features, center, 1.4)
+  }, [ready, features, center])
 
-      // Update sun position and shadow camera to match new view
-      sun.position.set(span * 0.6, span * 1.5, span * 0.8)
-      sun.target.position.set(0, 0, 0)
-      sun.target.updateMatrixWorld()
-      const shadowExtent = span * 2
-      sun.shadow.camera.left = -shadowExtent
-      sun.shadow.camera.right = shadowExtent
-      sun.shadow.camera.top = shadowExtent
-      sun.shadow.camera.bottom = -shadowExtent
-      sun.shadow.camera.near = 1
-      sun.shadow.camera.far = span * 12
-      sun.shadow.camera.updateProjectionMatrix()
+  // Zoom the camera in or out.
+  const handleZoom = (direction: 1 | -1) => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+    const height = viewer.camera.positionCartographic.height
+    if (direction === 1) viewer.camera.zoomIn(height * 0.3)
+    else viewer.camera.zoomOut(height * 0.3)
+  }
+
+  // Reset the camera to fit the current data.
+  const handleReset = () => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+    setFollowCat(false)
+    flyToData(viewer, featuresRef.current, centerRef.current, 1.2)
+  }
+
+  // Toggle Cesium world terrain (requires a Cesium ion token).
+  const handleTerrain = async () => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+    if (!hasIonToken) {
+      setSceneError('Terrain needs a Cesium ion token. Set VITE_CESIUM_ION_TOKEN in the frontend .env file.')
+      return
     }
-  }, [features, layers, visibleLayers, center, selected])
+    const next = !terrainOn
+    setTerrainOn(next)
+    try {
+      const provider = next
+        ? await Cesium.createWorldTerrainAsync()
+        : new Cesium.EllipsoidTerrainProvider()
+      const current = viewerRef.current
+      if (!current || current.isDestroyed()) return
+      current.scene.setTerrain(new Cesium.Terrain(Promise.resolve(provider)))
+    } catch (error) {
+      setTerrainOn(false)
+      const message = error instanceof Error ? error.message : String(error)
+      setSceneError(`Terrain is not available. ${message}`)
+    }
+  }
+
+  // Toggle fullscreen on the map wrapper.
+  const handleFullscreen = () => {
+    const element = wrapperRef.current
+    if (!element) return
+    if (document.fullscreenElement) {
+      void document.exitFullscreen()
+    } else {
+      void element.requestFullscreen().catch(() => undefined)
+    }
+  }
+
+  // Clear selection from the info card and the parent feature state.
+  const handleCloseInfo = () => {
+    setInfoCard(null)
+    setSelectedCatId(null)
+    setFollowCat(false)
+    onSelectRef.current(null)
+  }
+
+  const hasCats = catList.length > 0
+  const loadingVisible = tilesLoading || tilesetLoading
 
   return (
-    <div className="map-wrap map3d-wrap">
-      <div ref={mountRef} className="map-canvas map3d-canvas" />
-      <div className="map3d-badge">3D</div>
-      <div className="map3d-hint">Drag to rotate · Scroll to zoom · Right-drag to pan</div>
-      {features.length === 0 && (
+    <div ref={wrapperRef} className="map-wrap map3d-wrap">
+      <div ref={containerRef} className="map-canvas map3d-canvas" />
+
+      <div className="map3d-badge">CESIUM 3D</div>
+
+      <div className="map3d-toolbar" role="group" aria-label="3D map controls">
+        <button type="button" onClick={() => handleZoom(1)} title="Zoom in" aria-label="Zoom in">
+          +
+        </button>
+        <button type="button" onClick={() => handleZoom(-1)} title="Zoom out" aria-label="Zoom out">
+          −
+        </button>
+        <button type="button" onClick={handleReset} title="Reset camera">
+          Reset
+        </button>
+        <button
+          type="button"
+          className={terrainOn ? 'active' : ''}
+          onClick={() => void handleTerrain()}
+          title={hasIonToken ? 'Toggle terrain' : 'Set VITE_CESIUM_ION_TOKEN to enable terrain'}
+          disabled={!hasIonToken}
+        >
+          Terrain
+        </button>
+        <button
+          type="button"
+          className={satelliteOn ? 'active' : ''}
+          onClick={() => setSatelliteOn((value) => !value)}
+          title="Toggle satellite imagery"
+        >
+          Satellite
+        </button>
+        <button
+          type="button"
+          className={buildingsOn ? 'active' : ''}
+          onClick={() => setBuildingsOn((value) => !value)}
+          title="Toggle buildings"
+        >
+          Buildings
+        </button>
+        <button
+          type="button"
+          className={catsOn ? 'active' : ''}
+          onClick={() => setCatsOn((value) => !value)}
+          disabled={!hasCats}
+          title={hasCats ? 'Toggle cat tracking' : 'No cat tracking data supplied'}
+        >
+          Cats
+        </button>
+        <button
+          type="button"
+          className={followCat ? 'active' : ''}
+          onClick={() => setFollowCat((value) => !value)}
+          disabled={!selectedCat}
+          title={selectedCat ? 'Follow selected cat' : 'Select a cat first'}
+        >
+          Follow cat
+        </button>
+        <button
+          type="button"
+          className={historyOn ? 'active' : ''}
+          onClick={() => setHistoryOn((value) => !value)}
+          disabled={!hasCats}
+          title="Show cat movement history"
+        >
+          History
+        </button>
+        <button type="button" onClick={handleFullscreen} title="Fullscreen">
+          {fullscreen ? 'Exit full' : 'Fullscreen'}
+        </button>
+      </div>
+
+      {loadingVisible && <div className="map3d-loading">Loading 3D scene…</div>}
+
+      {sceneError && (
+        <div className="map3d-error" role="status">
+          <span>{sceneError}</span>
+          <button type="button" onClick={() => setSceneError(null)} aria-label="Dismiss message">
+            ×
+          </button>
+        </div>
+      )}
+
+      {activeInfo && (
+        <aside className="map3d-info" aria-label="Selected map item">
+          <div className="map3d-info-head">
+            <div>
+              <h3>{activeInfo.title}</h3>
+              <p>{activeInfo.subtitle}</p>
+            </div>
+            <button type="button" className="map3d-info-close" onClick={handleCloseInfo} aria-label="Close info">
+              ×
+            </button>
+          </div>
+          <dl className="map3d-info-list">
+            {activeInfo.rows.map(([label, value]) => (
+              <div key={label} className="map3d-info-row">
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+          {activeInfo.kind === 'cat' && selectedCat && (
+            <p className="map3d-info-note">
+              Tracking data is shown only from supplied records. Unavailable or inactive states are not simulated.
+            </p>
+          )}
+        </aside>
+      )}
+
+      {features.length === 0 && catList.length === 0 && (
         <div className="map-hint">
           <p>No features yet. Send a request to build the 3D map.</p>
         </div>
       )}
+
+      <div className="map3d-hint">Drag to rotate · Right-drag to tilt · Scroll to zoom</div>
     </div>
   )
 }
