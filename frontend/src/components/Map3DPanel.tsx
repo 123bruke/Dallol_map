@@ -107,7 +107,7 @@ function createBuildingMaterial(index: number): THREE.MeshStandardMaterial {
   })
 }
 
-// Create a building shape with window cutouts using rect operations
+// Create a building shape from the ring points
 function createBuildingShape(ring: THREE.Vector2[]): THREE.Shape {
   // Start with the outer ring
   const shape = new THREE.Shape()
@@ -120,43 +120,6 @@ function createBuildingShape(ring: THREE.Vector2[]): THREE.Shape {
       shape.lineTo(v.x, v.y)
     } else {
       shape.moveTo(v.x, v.y)
-    }
-  }
-
-  // Add window cutouts: cut rectangles along the shape edges
-  // Only if shape has enough points
-  if (ring.length > 8) {
-    // Approximate center
-    let sumX = 0,
-      sumZ = 0
-    for (const v of ring) {
-      sumX += v.x
-      sumZ += v.y // Vector2.y stores the Z coordinate
-    }
-    const centerX = sumX / ring.length
-    const centerZ = sumZ / ring.length
-
-    // Grid size based on shape width
-    const width = Math.max(1, ring[ring.length - 1].x - ring[0].x)
-    const height = Math.max(1, ring[ring.length - 1].y - ring[0].y)
-    const gridSize = Math.max(2, Math.floor(Math.sqrt(ring.length / 4)))
-
-    const cellW = width / gridSize
-    const cellH = height / gridSize
-    const windowW = Math.max(0.3, cellW * 0.2)
-    const windowH = Math.max(0.3, cellH * 0.2)
-
-    for (let gx = 0; gx < gridSize; gx++) {
-      for (let gz = 0; gz < gridSize; gz++) {
-        const wx = centerX - width / 2 + (gx + 0.5) * cellW
-        const wz = centerZ - height / 2 + (gz + 0.5) * cellH
-        // Cut a rectangle: move to bottom-left, lineTo each corner
-        shape.moveTo(wx - windowW / 2, wz - windowH / 2)
-        shape.lineTo(wx + windowW / 2, wz - windowH / 2)
-        shape.lineTo(wx + windowW / 2, wz + windowH / 2)
-        shape.lineTo(wx - windowW / 2, wz + windowH / 2)
-        shape.lineTo(wx - windowW / 2, wz - windowH / 2) // close the cutout path
-      }
     }
   }
 
